@@ -22,6 +22,8 @@ class ResizeInstanceMask : public ResizeBBox {
     operation::Context ctx(device_, stream_);
     warp_affine_ = operation::Managed<operation::WarpAffine>::Create("bilinear");
     permute_ = operation::Managed<::mmdeploy::operation::Permute>::Create();
+    resize_ = operation::Managed<operation::Resize>::Create("bilinear");
+    crop_ = operation::Managed<operation::Crop>::Create();
   }
 
   // TODO: remove duplication
@@ -134,31 +136,54 @@ class ResizeInstanceMask : public ResizeBBox {
         }
       }
 
-    } else {  // rtmdet-inst
+    // } else {  // rtmdet-inst
+    //   auto mask_channel = (int)d_mask.shape(0);
+    //   auto mask_height = (int)d_mask.shape(1);
+    //   auto mask_width = (int)d_mask.shape(2);
+    //   // (C, H, W) -> (H, W, C)
+    //   std::vector<int> axes = {1, 2, 0};
+    //   OUTCOME_TRY(permute_.Apply(d_mask, d_mask, axes));
+    //   Device host{"cpu"};
+    //   OUTCOME_TRY(auto cpu_mask, MakeAvailableOnDevice(d_mask, host, stream_));
+    //   OUTCOME_TRY(stream().Wait());
+    //   cv::Mat mask_mat(mask_height, mask_width, CV_32FC(mask_channel), cpu_mask.data());
+    //   int resize_height = int(mask_height / scale_factor_[1] + 0.5);
+    //   int resize_width = int(mask_width / scale_factor_[0] + 0.5);
+    //   // skip resize if scale_factor is 1.0
+    //   if (resize_height != mask_height || resize_width != mask_width) {
+    //     cv::resize(mask_mat, mask_mat, cv::Size(resize_width, resize_height), cv::INTER_LINEAR);
+    //   }
+    //   // crop masks
+    //   mask_mat = mask_mat(cv::Range(0, img_h), cv::Range(0, img_w)).clone();
+
+    //   for (int i = 0; i < (int)result.size(); i++) {
+    //     cv::Mat mask_;
+    //     cv::extractChannel(mask_mat, mask_, i);
+    //     Tensor mask_t = cpu::CVMat2Tensor(mask_);
+    //     h_warped_masks.emplace_back(mask_t);
+    //   }
+    // }
+    } else { // rtmdet-inst
       auto mask_channel = (int)d_mask.shape(0);
       auto mask_height = (int)d_mask.shape(1);
       auto mask_width = (int)d_mask.shape(2);
-      // (C, H, W) -> (H, W, C)
-      std::vector<int> axes = {1, 2, 0};
-      OUTCOME_TRY(permute_.Apply(d_mask, d_mask, axes));
-      Device host{"cpu"};
-      OUTCOME_TRY(auto cpu_mask, MakeAvailableOnDevice(d_mask, host, stream_));
-      OUTCOME_TRY(stream().Wait());
-      cv::Mat mask_mat(mask_height, mask_width, CV_32FC(mask_channel), cpu_mask.data());
+      // (C, H, W)
+      // get resize params
       int resize_height = int(mask_height / scale_factor_[1] + 0.5);
       int resize_width = int(mask_width / scale_factor_[0] + 0.5);
-      // skip resize if scale_factor is 1.0
-      if (resize_height != mask_height || resize_width != mask_width) {
-        cv::resize(mask_mat, mask_mat, cv::Size(resize_width, resize_height), cv::INTER_LINEAR);
-      }
-      // crop masks
-      mask_mat = mask_mat(cv::Range(0, img_h), cv::Range(0, img_w)).clone();
-
       for (int i = 0; i < (int)result.size(); i++) {
-        cv::Mat mask_;
-        cv::extractChannel(mask_mat, mask_, i);
-        Tensor mask_t = cpu::CVMat2Tensor(mask_);
-        h_warped_masks.emplace_back(mask_t);
+        auto mask = d_mask.Slice(i);
+        mask.Reshape({1, mask_height, mask_width, 1});
+        // resize masks to origin image shape instead of input image shape
+        // default is true
+        if (is_resize_mask_) {
+          Tensor& warped_mask = warped_masks.emplace_back();
+          OUTCOME_TRY(resize_.Apply(mask, warped_mask, resize_height, resize_width));
+          OUTCOME_TRY(crop_.Apply(warped_mask, warped_mask, 0, 0, img_h - 1, img_w - 1));
+          OUTCOME_TRY(CopyToHost(warped_mask, h_warped_masks.emplace_back()));
+        } else {
+          OUTCOME_TRY(CopyToHost(mask, h_warped_masks.emplace_back()));
+        }
       }
     }
 
@@ -191,6 +216,8 @@ class ResizeInstanceMask : public ResizeBBox {
  private:
   operation::Managed<operation::WarpAffine> warp_affine_;
   ::mmdeploy::operation::Managed<::mmdeploy::operation::Permute> permute_;
+  operation::Managed<operation::Resize> resize_;
+  operation::Managed<operation::Crop> crop_;
   float mask_thr_binary_{.5f};
   bool is_rcnn_{true};
   bool is_resize_mask_{true};
